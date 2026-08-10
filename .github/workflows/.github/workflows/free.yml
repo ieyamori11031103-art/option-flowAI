@@ -1,0 +1,251 @@
+# option-flowAI
+オプション分析ツール。
+#!/usr/bin/env python3
+"""
+無料版 — Yahoo Finance（yfinance）だけでストライク別の需給を出す
+
+有料APIとの違い:
+  取れるもの : ストライク別のOI・出来高・気配(bid/ask)・IV・最終約定価格
+  取れないもの: 約定1本ごとのティック
+  → 「$1.4Mの大口CALL売り」を1本単位で特定するのは無理。
+     ただし「このストライクに買いが厚い／売りが厚い」は出せる。
+
+2つのモード:
+  snapshot … 1回だけ取得。すぐ結果が出る。その日の最終約定の向きで色分け
+  watch    … 場中に一定間隔で取得しSQLiteに蓄積。出来高の増分ごとに向きを判定するので
+             snapshotより精度が高い。今日から回すほど厚くなる
+
+使い方:
+    pip install yfinance --break-system-packages
+    python free_us.py AAOI                       # 1回だけ
+    python free_us.py AAOI --watch --interval 5  # 場中に5分ごと蓄積
+    python free_us.py AAOI --from-db             # 蓄積済みDBから出力
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import math
+import os
+import sqlite3
+import sys
+import time
+
+from flow_classifier import classify_aggressor
+from strike_profile import build_profile, find_key_lines, squeeze_score, format_read
+import json
+from run_us import write_html, TEMPLATE
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(HERE, "free_flow.db")
+
+
+# ---------------------------------------------------------------------------
+
+def init_db():
+    con = sqlite3.connect(DB)
+    con.execute("""CREATE TABLE IF NOT EXISTS snap(
+        ts INTEGER, ticker TEXT, contract TEXT, expiry TEXT, right TEXT,
+        strike REAL, last REAL, bid REAL, ask REAL, volume INTEGER,
+        oi INTEGER, iv REAL,
+        PRIMARY KEY(ts, contract))""")
+    con.commit()
+    return con
+
+
+def fetch_snapshot(ticker: str, max_dte: int):
+    """yfinance からチェーンを取る。戻り値: (行リスト, 現値)"""
+    import yfinance as yf
+
+    tk = yf.Ticker(ticker)
+    try:
+        spot = float(tk.fast_info["last_price"])
+    except Exception:
+        h = tk.history(period="1d")
+        spot = float(h["Close"].iloc[-1]) if len(h) else 0.0
+
+    today = dt.date.today()
+    exps = [e for e in (tk.options or [])
+            if 0 <= (dt.date.fromisoformat(e) - today).days <= max_dte]
+
+    rows = []
+    for e in exps:
+        try:
+            ch = tk.option_chain(e)
+        except Exception as ex:
+            print(f"  {e} 取得失敗: {ex}", file=sys.stderr)
+            continue
+        for df, right in ((ch.calls, "C"), (ch.puts, "P")):
+            for r in df.itertuples():
+                vol = 0 if (r.volume is None or (isinstance(r.volume, float) and math.isnan(r.volume))) else int(r.volume)
+                rows.append({
+                    "contract": r.contractSymbol, "expiry": e, "right": right,
+                    "strike": float(r.strike), "last": float(r.lastPrice or 0),
+                    "bid": float(r.bid or 0), "ask": float(r.ask or 0),
+                    "volume": vol, "oi": int(r.openInterest or 0),
+                    "iv": float(r.impliedVolatility or 0),
+                })
+    return rows, spot
+
+
+def store(con, ticker, rows):
+    ts = int(time.time())
+    con.executemany(
+        "INSERT OR REPLACE INTO snap VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        [(ts, ticker, r["contract"], r["expiry"], r["right"], r["strike"],
+          r["last"], r["bid"], r["ask"], r["volume"], r["oi"], r["iv"]) for r in rows])
+    con.commit()
+    return ts
+
+
+# ---------------------------------------------------------------------------
+# スナップショット1枚から需給を推定
+# ---------------------------------------------------------------------------
+
+def rows_from_snapshot(rows, today, min_vol=1):
+    """その日の最終約定の向きで、出来高まるごとを1本の約定とみなす（粗い近似）。"""
+    out = []
+    for r in rows:
+        if r["volume"] < min_vol or r["last"] <= 0:
+            continue
+        a = classify_aggressor(r["last"], r["bid"], r["ask"])
+        if a.side == "UNKNOWN":
+            continue
+        dte = max((dt.date.fromisoformat(r["expiry"]) - today).days, 1)
+        out.append({"strike": r["strike"], "right": r["right"], "size": r["volume"],
+                    "price": r["last"], "side": a.side, "multileg": False,
+                    "T": dte / 365, "iv": r["iv"] or 0.6, "grade": a.grade})
+    return out
+
+
+def rows_from_db(con, ticker, today):
+    """蓄積したスナップショットの差分から、時間帯ごとの向きを積み上げる。"""
+    cur = con.execute(
+        "SELECT ts,contract,expiry,right,strike,last,bid,ask,volume,iv "
+        "FROM snap WHERE ticker=? ORDER BY contract, ts", (ticker,))
+    prev = {}
+    out = []
+    for ts, c, exp, rt, k, last, bid, ask, vol, iv in cur:
+        p = prev.get(c)
+        prev[c] = vol
+        if p is None or vol <= p or last <= 0:
+            continue
+        dv = vol - p                      # この区間で新たに出来た枚数
+        a = classify_aggressor(last, bid, ask)
+        if a.side == "UNKNOWN":
+            continue
+        dte = max((dt.date.fromisoformat(exp) - today).days, 1)
+        out.append({"strike": k, "right": rt, "size": dv, "price": last,
+                    "side": a.side, "multileg": False, "T": dte / 365,
+                    "iv": iv or 0.6, "grade": a.grade})
+    return out
+
+
+# ---------------------------------------------------------------------------
+
+def write_oi_html(path, tk, oibars, spot, iv, days, asof):
+    """気配が取れないときは、建玉ラダーだけを出す（売り買いの別なし）。"""
+    html = open(TEMPLATE, encoding="utf-8").read()
+    meta = {"ticker": tk, "spot": round(spot, 2), "iv": round(iv, 3),
+            "days": days, "si": 0, "asof": asof + "・建玉のみ", "mode": "oi"}
+    block = ("/*__DATA_START__*/\n"
+             f"const META = {json.dumps(meta, ensure_ascii=False)};\n"
+             f"const OIBARS = {json.dumps(oibars)};\n"
+             "const TRADES = [];\n"
+             "/*__DATA_END__*/")
+    a = html.index("/*__DATA_START__*/")
+    b = html.index("/*__DATA_END__*/") + len("/*__DATA_END__*/")
+    open(path, "w", encoding="utf-8").write(html[:a] + block + html[b:])
+
+
+def oi_ladder(rows, spot, band=0.45, top=18):
+    agg = {}
+    for r in rows:
+        if not (spot*(1-band) <= r["strike"] <= spot*(1+band)):
+            continue
+        d = agg.setdefault(r["strike"], {"k": r["strike"], "c": 0, "p": 0})
+        d["c" if r["right"] == "C" else "p"] += r["oi"]
+    out = sorted(agg.values(), key=lambda d: d["c"]+d["p"], reverse=True)[:top]
+    return sorted(out, key=lambda d: d["k"])
+
+
+def has_quotes(rows, need=20):
+    return sum(1 for r in rows if r["ask"] > 0 and r["ask"] >= r["bid"]) >= need
+
+
+def report(tk, rows, spot, asof, si):
+    if not rows:
+        sys.exit("判定できる約定がありませんでした。--min-vol を下げるか、場中に実行してください。")
+    iv = sum(r["iv"] for r in rows) / len(rows) or 0.6
+    days = max(int(round(min(r["T"] for r in rows) * 365)), 1)
+    prof = build_profile(rows, spot)
+    kl = find_key_lines(prof, spot)
+    sq = squeeze_score(prof, spot, kl, days / 365, iv, si or None)
+    print(format_read(prof, spot, kl, sq, tk))
+
+    os.makedirs(os.path.join(HERE, "out"), exist_ok=True)
+    hp = os.path.join(HERE, "out", f"{tk}_free.html")
+    write_html(hp, tk, [{**r, "right": r["right"], "side": r["side"]} for r in rows],
+               spot, iv, days, si, asof)
+    print(f"\n出力: {hp}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ticker")
+    ap.add_argument("--max-dte", type=int, default=45)
+    ap.add_argument("--min-vol", type=int, default=50)
+    ap.add_argument("--short-interest", type=float, default=0.0)
+    ap.add_argument("--watch", action="store_true", help="場中に繰り返し取得して蓄積")
+    ap.add_argument("--interval", type=int, default=5, help="watch時の間隔(分)")
+    ap.add_argument("--from-db", action="store_true", help="蓄積済みDBから出力")
+    a = ap.parse_args()
+
+    tk = a.ticker.upper()
+    today = dt.date.today()
+    con = init_db()
+
+    if a.from_db:
+        rows = rows_from_db(con, tk, today)
+        snap, spot = fetch_snapshot(tk, a.max_dte)
+        report(tk, rows, spot, f"{today} 蓄積分", a.short_interest)
+        return
+
+    if a.watch:
+        print(f"{tk} を{a.interval}分ごとに蓄積します。Ctrl+C で停止。")
+        try:
+            while True:
+                rows, spot = fetch_snapshot(tk, a.max_dte)
+                ts = store(con, tk, rows)
+                traded = sum(1 for r in rows if r["volume"] > 0)
+                print(f"  {dt.datetime.fromtimestamp(ts):%H:%M:%S} "
+                      f"${spot:.2f} {len(rows)}契約 (出来高あり {traded})", flush=True)
+                time.sleep(a.interval * 60)
+        except KeyboardInterrupt:
+            print("\n停止しました。--from-db で出力できます。")
+        return
+
+    rows, spot = fetch_snapshot(tk, a.max_dte)
+    store(con, tk, rows)
+    print(f"{tk} 現値 ${spot:.2f} / {len(rows)}契約")
+
+    if not has_quotes(rows):
+        print("\n気配(bid/ask)が空です。米国市場の時間外はYahooが気配を返しません。")
+        print("売り買いの判別はできないので、建玉ラダーだけ出力します。")
+        bars = oi_ladder(rows, spot)
+        iv = (sum(r["iv"] for r in rows if r["iv"]) / max(sum(1 for r in rows if r["iv"]), 1)) or 0.6
+        dte = max(min((dt.date.fromisoformat(r["expiry"]) - today).days for r in rows), 1)
+        os.makedirs(os.path.join(HERE, "out"), exist_ok=True)
+        hp = os.path.join(HERE, "out", f"{tk}_free.html")
+        write_oi_html(hp, tk, bars, spot, iv, dte, str(today))
+        for b in bars:
+            print(f"  {b['k']:>8.0f}  CALL {b['c']:>8,}  PUT {b['p']:>8,}")
+        print(f"\n出力: {hp}")
+        return
+
+    report(tk, rows_from_snapshot(rows, today, a.min_vol), spot, str(today), a.short_interest)
+
+
+if __name__ == "__main__":
+    main()
